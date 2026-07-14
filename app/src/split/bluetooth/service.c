@@ -312,6 +312,27 @@ static int zmk_split_bt_sensor_triggered(uint8_t sensor_index,
 
 #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
 
+struct input_notify_wrapper {
+    uint16_t attr_index;
+    struct zmk_split_input_event_payload payload;
+};
+
+K_MSGQ_DEFINE(input_event_msgq, sizeof(struct input_notify_wrapper),
+              CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_POSITION_QUEUE_SIZE, 4);
+
+void send_input_event_callback(struct k_work *work) {
+    struct input_notify_wrapper wrapper;
+    while (k_msgq_get(&input_event_msgq, &wrapper, K_NO_WAIT) == 0) {
+        int err = bt_gatt_notify(NULL, &split_svc.attrs[wrapper.attr_index],
+                                 &wrapper.payload, sizeof(wrapper.payload));
+        if (err) {
+            LOG_DBG("Error notifying %d", err);
+        }
+    }
+};
+
+K_WORK_DEFINE(service_input_notify_work, send_input_event_callback);
+
 static int zmk_split_bt_report_input(uint8_t reg, uint8_t type, uint16_t code, int32_t value,
                                      bool sync) {
 
@@ -319,14 +340,33 @@ static int zmk_split_bt_report_input(uint8_t reg, uint8_t type, uint16_t code, i
         if (bt_uuid_cmp(split_svc.attrs[i].uuid,
                         BT_UUID_DECLARE_128(ZMK_SPLIT_BT_INPUT_EVENT_UUID)) == 0 &&
             (uint8_t)(uint32_t)split_svc.attrs[i + 2].user_data == reg) {
-            struct zmk_split_input_event_payload payload = {
-                .type = type,
-                .code = code,
-                .value = value,
-                .sync = sync ? 1 : 0,
+            struct input_notify_wrapper wrapper = {
+                .attr_index = i,
+                .payload = {
+                    .type = type,
+                    .code = code,
+                    .value = value,
+                    .sync = sync ? 1 : 0,
+                },
             };
 
-            return bt_gatt_notify(NULL, &split_svc.attrs[i], &payload, sizeof(payload));
+            int err = k_msgq_put(&input_event_msgq, &wrapper, K_MSEC(100));
+            if (err) {
+                switch (err) {
+                case -EAGAIN: {
+                    LOG_WRN("Input event message queue full, popping first and queueing again");
+                    struct input_notify_wrapper discarded;
+                    k_msgq_get(&input_event_msgq, &discarded, K_NO_WAIT);
+                    return zmk_split_bt_report_input(reg, type, code, value, sync);
+                }
+                default:
+                    LOG_WRN("Failed to queue input event to send (%d)", err);
+                    return err;
+                }
+            }
+
+            k_work_submit_to_queue(&service_work_q, &service_input_notify_work);
+            return 0;
         }
     }
     return -ENODEV;
